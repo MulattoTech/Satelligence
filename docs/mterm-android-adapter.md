@@ -26,7 +26,16 @@ mterm-cli mcp --stdio --root PATH --android-profile ABSOLUTE_JSON [--allow-andro
 Schema checks match the CLI's current `androidInputs` JSON schemas while
 allowing the CLI's JSON Schema metadata. The adapter does not implement Android
 authentication, permission prompts, network access, device discovery, or live
-model calls. MTerm-CLI owns those behaviors. Local fake-backed unit tests
-validate the adapter contract. A direct MCP tools/list probe against the local
-CLI verified its current Android schemas; neither check establishes physical
-Android connectivity or action success.
+model calls. MTerm-CLI owns the Android session. On Windows the adapter closes
+the input pipe before forcing launcher cleanup so the Node host behind a
+command wrapper can exit. After an uncertain action, inspect the device before
+opening another session.
+
+On 2026-12-12 a local Windows test used the compiled CLI and a private
+1080 × 1920 portrait profile on the Google Play Games Developer Emulator.
+The Python adapter observed Home, opened Settings, verified Settings,
+closed it and verified Home. Status reported zero remaining actions and
+control off. A separate invalid action test confirmed that the failed
+session did not reopen and the child host exited. The checks covered the
+adapter and emulator only. Live chat integration, physical devices and
+other app layouts still require qualification.

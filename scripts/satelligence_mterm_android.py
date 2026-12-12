@@ -108,6 +108,18 @@ class _Rpc(bridge._Rpc):
         self.deadline = time.monotonic() + self.timeout
         return super().finish()
 
+    def close(self):
+        # On Windows a .cmd launcher can exit before its Node child. Signal EOF
+        # to the actual MCP host before falling back to forced launcher cleanup.
+        try:
+            if self.p.poll() is None and not self.p.stdin.closed:
+                self.p.stdin.close()
+                self.p.wait(timeout=1)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        finally:
+            super().close()
+
 
 def _validate_catalog(rpc, allow_control):
     init = rpc.call("initialize", {"protocolVersion": _PROTOCOL, "capabilities": {},
@@ -274,7 +286,12 @@ class AndroidMTermAdapter:
                 rpc, self._rpc = self._rpc, None
                 self._closed = True
                 if rpc is not None:
-                    rpc.close()
+                    try:
+                        rpc.close()
+                    except (bridge.ToolDenied, OSError, ValueError, subprocess.TimeoutExpired):
+                        raise AndroidMTermUnavailable(
+                            "MTerm Android operation failed, cleanup unconfirmed. "
+                            "Inspect the device before trying again.") from None
                 raise AndroidMTermUnavailable("MTerm Android operation failed.") from None
 
     def status(self):

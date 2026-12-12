@@ -151,6 +151,30 @@ class AndroidMTermTests(unittest.TestCase):
         self.assertEqual(len([x for x in FakeRpc.calls if x[0] == "start"]), 1)
         self.assertEqual(len([x for x in FakeRpc.calls if x[0] == "tools/call"]), 1)
 
+    def test_cleanup_failure_after_uncertain_action_is_bounded_and_not_replayed(self):
+        adapter = self.adapter(True)
+        FakeRpc.fail_tool = True
+        with patch.object(FakeRpc, "close", side_effect=android.bridge.ToolDenied("private diagnostic")):
+            with self.assertRaisesRegex(android.AndroidMTermUnavailable, "cleanup unconfirmed") as raised:
+                adapter.act("tap", "0b6c7be1-6e0a-4c3b-a4c1-74c55b3a56c6")
+        self.assertNotIn("private", str(raised.exception))
+        with self.assertRaises(android.AndroidMTermUnavailable):
+            adapter.status()
+        self.assertEqual(sum(name == "tools/call" for name, _ in FakeRpc.calls), 1)
+
+    def test_rpc_signals_eof_before_forcing_cleanup(self):
+        self.patch.stop()
+        from unittest.mock import Mock
+        rpc = android._Rpc.__new__(android._Rpc)
+        rpc.p = Mock()
+        rpc.p.stdin.closed = False
+        rpc.p.poll.return_value = None
+        with patch.object(android.bridge._Rpc, "close") as cleanup:
+            rpc.close()
+        rpc.p.stdin.close.assert_called_once_with()
+        rpc.p.wait.assert_called_once_with(timeout=1)
+        cleanup.assert_called_once_with()
+
     def test_context_manager_closes_the_shared_session(self):
         with self.adapter() as adapter:
             adapter.status()
