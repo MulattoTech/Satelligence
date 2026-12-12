@@ -11,11 +11,11 @@ import base64
 import os
 from pathlib import Path
 import queue
+import re
 import shutil
 import subprocess
 import threading
 import time
-import uuid
 
 import satelligence_mterm_readonly as bridge
 
@@ -24,12 +24,17 @@ _STATUS = "mterm_android_status"
 _OBSERVE = "mterm_android_observe"
 _ACT = "mterm_android_act"
 _PROTOCOL = "2025-11-25"
+_SERVER_VERSION = "0.0.1-preview.1"
 _MAX_TEXT = 1_048_576
 _MAX_IMAGE = 8_388_608
+_ACTION_ID = re.compile(r"^[a-z][a-z0-9_-]{0,47}$", re.ASCII)
+_OBSERVATION_ID = re.compile(
+    r"^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|"
+    r"00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$", re.ASCII)
 _EMPTY_SCHEMA = {"type": "object", "properties": {}, "additionalProperties": False}
 _ACT_SCHEMA = {"type": "object", "properties": {
-    "action": {"type": "string", "minLength": 1, "maxLength": 1024},
-    "observationId": {"type": "string", "format": "uuid"}},
+    "action": {"type": "string", "pattern": _ACTION_ID.pattern},
+    "observationId": {"type": "string", "format": "uuid", "pattern": _OBSERVATION_ID.pattern}},
     "required": ["action", "observationId"], "additionalProperties": False}
 
 
@@ -76,6 +81,7 @@ def _environment():
 class _Rpc(bridge._Rpc):
     """Bounded direct stdio child, reusing the local bridge framing guards."""
     def __init__(self, command, *, timeout=20):
+        self.timeout = timeout
         self.deadline = time.monotonic() + timeout
         self.cancelled = threading.Event()
         self._queue = queue.Queue(maxsize=4)
@@ -92,12 +98,22 @@ class _Rpc(bridge._Rpc):
         self.reader = threading.Thread(target=self._read, daemon=True)
         self.reader.start()
 
+    def call(self, method, params):
+        # A session can remain open across observations. Give each RPC its own
+        # bounded deadline rather than letting the initial handshake expire it.
+        self.deadline = time.monotonic() + self.timeout
+        return super().call(method, params)
+
+    def finish(self):
+        self.deadline = time.monotonic() + self.timeout
+        return super().finish()
+
 
 def _validate_catalog(rpc, allow_control):
     init = rpc.call("initialize", {"protocolVersion": _PROTOCOL, "capabilities": {},
                                   "clientInfo": {"name": "satelligence-android", "version": "0.1"}})
     _need(init.get("protocolVersion") == _PROTOCOL and
-          type(init.get("serverInfo")) is dict and init["serverInfo"].get("name") == "mterm-cli" and
+          init.get("serverInfo") == {"name": "mterm-cli", "version": _SERVER_VERSION} and
           type(init.get("capabilities")) is dict and "tools" in init["capabilities"],
           "unexpected MTerm MCP identity")
     rpc.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
@@ -115,12 +131,33 @@ def _validate_catalog(rpc, allow_control):
         expected += ((_ACT, _ACT_SCHEMA, False),)
     for name, schema, readonly in expected:
         item = catalog.get(name)
-        _need(type(item) is dict and item.get("inputSchema") == schema,
+        _need(type(item) is dict and _schema_matches(name, item.get("inputSchema"), schema),
               "Android MCP schema drift")
         hints = item.get("annotations")
         _need(type(hints) is dict and hints.get("readOnlyHint") is readonly and
-              hints.get("destructiveHint") is (not readonly), "Android MCP annotation mismatch")
+              hints.get("destructiveHint") is (not readonly) and
+              hints.get("openWorldHint") is True, "Android MCP annotation mismatch")
     _need(not allow_control or _ACT in catalog, "Android control tool unavailable")
+
+
+def _schema_matches(name, actual, _expected):
+    """Check the stable input contract while accepting Zod draft-7 details."""
+    if type(actual) is not dict or actual.get("type") != "object" or actual.get("additionalProperties") is not False:
+        return False
+    properties = actual.get("properties")
+    required = actual.get("required", [])
+    if type(properties) is not dict or type(required) is not list:
+        return False
+    if name in (_STATUS, _OBSERVE):
+        return not properties and not required
+    if set(properties) != {"action", "observationId"} or set(required) != {"action", "observationId"}:
+        return False
+    action, observation = properties["action"], properties["observationId"]
+    return (type(action) is dict and action.get("type") == "string" and
+            action.get("pattern") == _ACTION_ID.pattern and
+            type(observation) is dict and observation.get("type") == "string" and
+            observation.get("format") == "uuid" and
+            observation.get("pattern") == _OBSERVATION_ID.pattern)
 
 
 def _result(native, tool):
@@ -136,7 +173,7 @@ def _result(native, tool):
                   len(block["text"].encode("utf-8")) <= _MAX_TEXT and not texts,
                   "invalid Android JSON text")
             texts.append(block["text"])
-        elif block.get("type") == "image" and tool == _OBSERVE:
+        elif block.get("type") == "image" and tool in (_OBSERVE, _ACT):
             _need(set(block) == {"type", "mimeType", "data"} and
                   block.get("mimeType") in ("image/png", "image/jpeg", "image/webp") and
                   type(block.get("data")) is str and len(block["data"]) <= _MAX_IMAGE * 2,
@@ -161,35 +198,84 @@ def _result(native, tool):
 
 class AndroidMTermAdapter:
     """Owner-invoked status/observation adapter with explicit control opt-in."""
-    def __init__(self, root, profile, *, allow_control=False, timeout_seconds=20):
+    def __init__(self, root, profile, *, allow_control=False, timeout_seconds=20,
+                 session_timeout_seconds=1800, max_calls=32):
         _need(type(allow_control) is bool and type(timeout_seconds) in (int, float) and
-              1 <= timeout_seconds <= 30, "invalid Android adapter settings")
+              1 <= timeout_seconds <= 30 and type(session_timeout_seconds) is int and
+              1 <= session_timeout_seconds <= 1800 and type(max_calls) is int and
+              1 <= max_calls <= 128, "invalid Android adapter settings")
         self.root = _canonical_root(root)
         self.profile = _canonical_file(Path(profile))
         self.allow_control = allow_control
         self.timeout = timeout_seconds
+        self.session_timeout = session_timeout_seconds
+        self.max_calls = max_calls
+        self._rpc = None
+        self._opened_at = None
+        self._calls = 0
+        self._lock = threading.Lock()
+        self._closed = False
+
+    def _open(self):
+        cli = shutil.which("mterm-cli")
+        _need(bool(cli), "mterm-cli is unavailable")
+        command = [str(Path(cli).resolve()), "mcp", "--stdio", "--root", str(self.root),
+                   "--android-profile", str(self.profile)]
+        if self.allow_control:
+            command.append("--allow-android-control")
+        rpc = _Rpc(command, timeout=self.timeout)
+        try:
+            _validate_catalog(rpc, self.allow_control)
+        except BaseException:
+            rpc.close()
+            raise
+        self._rpc = rpc
+        self._opened_at = time.monotonic()
+        self._calls = 0
+
+    def close(self):
+        """Close the child once; a closed adapter cannot silently restart."""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            rpc, self._rpc = self._rpc, None
+            if rpc is not None:
+                try:
+                    rpc.finish()
+                finally:
+                    rpc.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        self.close()
+        return False
 
     def _call(self, tool, args):
-        try:
-            if tool == _ACT:
-                _need(self.allow_control, "Android control is not enabled")
-            cli = shutil.which("mterm-cli")
-            _need(bool(cli), "mterm-cli is unavailable")
-            command = [str(Path(cli).resolve()), "mcp", "--stdio", "--root", str(self.root),
-                       "--android-profile", str(self.profile)]
-            if self.allow_control:
-                command.append("--allow-android-control")
-            rpc = _Rpc(command, timeout=self.timeout)
+        with self._lock:
             try:
-                _validate_catalog(rpc, self.allow_control)
-                native = rpc.call("tools/call", {"name": tool, "arguments": args})
-                rpc.finish()
+                _need(not self._closed, "Android adapter session is closed")
+                if tool == _ACT:
+                    _need(self.allow_control, "Android control is not enabled")
+                if self._rpc is None:
+                    self._open()
+                _need(self._opened_at is not None and time.monotonic() - self._opened_at < self.session_timeout,
+                      "Android adapter session expired")
+                _need(self._calls < self.max_calls, "Android adapter call limit reached")
+                # Never retry after dispatch. Any ambiguous MCP failure tears down
+                # this client so an action cannot be replayed on a fresh session.
+                self._calls += 1
+                native = self._rpc.call("tools/call", {"name": tool, "arguments": args})
                 return _result(native, tool)
-            finally:
-                rpc.close()
-        except (bridge.ToolDenied, OSError, ValueError, TypeError, KeyError,
-                OverflowError, RecursionError):
-            raise AndroidMTermUnavailable("MTerm Android operation failed.") from None
+            except (bridge.ToolDenied, OSError, ValueError, TypeError, KeyError,
+                    OverflowError, RecursionError):
+                rpc, self._rpc = self._rpc, None
+                self._closed = True
+                if rpc is not None:
+                    rpc.close()
+                raise AndroidMTermUnavailable("MTerm Android operation failed.") from None
 
     def status(self):
         return self._call(_STATUS, {})
@@ -199,9 +285,10 @@ class AndroidMTermAdapter:
 
     def act(self, action, observation_id):
         try:
-            _need(type(action) is str and 0 < len(action) <= 1024 and "\x00" not in action,
+            _need(self.allow_control, "Android control is not enabled")
+            _need(type(action) is str and _ACTION_ID.fullmatch(action) is not None,
                   "invalid Android action")
-            _need(type(observation_id) is str and str(uuid.UUID(observation_id)) == observation_id.lower(),
+            _need(type(observation_id) is str and _OBSERVATION_ID.fullmatch(observation_id) is not None,
                   "valid observationId UUID required")
         except (bridge.ToolDenied, ValueError, TypeError):
             raise AndroidMTermUnavailable("MTerm Android operation failed.") from None
